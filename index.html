@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Œil rouge</title>
+<meta name="description" content="Un œil rouge géant dessiné en caractères ASCII sur fond noir. Il suit la souris ou le doigt. En restant appuyé, il s'illumine puis se déforme : pupille fendue, bugs d'image, particules.">
+
+<style>
+/* ============ 1. PAGE : noir, plein écran ============ */
+:root { color-scheme: dark; --rouge: #ff2a14; }
+html, body { height: 100%; margin: 0; background: #080607; overflow: hidden;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: none; }
+
+/* Textes façon terminal, dans les coins (touche H pour les cacher) */
+.info { position: fixed; pointer-events: none; white-space: pre; color: #d9d3c8;
+  font: 700 clamp(10px, 1.15vmin + 3px, 14px)/1.45 Consolas, Menlo, "DejaVu Sans Mono", monospace; }
+.info b { color: var(--rouge); }
+#hg { left: max(16px, env(safe-area-inset-left)); top: 14px; }
+#hd { right: max(16px, env(safe-area-inset-right)); top: 14px; text-align: right; }
+#bg { left: max(16px, env(safe-area-inset-left)); bottom: 14px; opacity: .75; }
+.nu .info { display: none; }
+@media (max-width: 600px) { .large { display: none; } }
+
+#secours { display: none; position: fixed; inset: 0; place-content: center; padding: 24px;
+  text-align: center; color: #d9d3c8; font: 17px/1.5 system-ui, sans-serif; }
+</style>
+</head>
+<body>
+
+<!-- ============ 2. STRUCTURE ============ -->
+<canvas id="oeil" role="img" aria-label="Un œil rouge en caractères ASCII qui suit le curseur"></canvas>
+<div class="info" id="hg"><b>OEIL</b>  02  ROUGE SANG
+      <b id="humeur">FIXE</b></div>
+<div class="info" id="hd"><span id="mesure"></span>
+<b id="pilote">PILOTE AUTO</b></div>
+<div class="info" id="bg"><span class="large">MODE ASCII COULEUR   DENSITE <span id="densite"></span>   H MASQUER   </span>RESTE APPUYE POUR L'ENERVER</div>
+<p id="secours">Cet œil a besoin de WebGL 2. Active l'accélération graphique ou essaie un autre navigateur.</p>
+
+<!-- ============ 3. SHADERS ============ -->
+<script type="x-shader" id="vs">#version 300 es
+in vec2 pos;
+void main() { gl_Position = vec4(pos, 0., 1.); }
+</script>
+
+<!-- PASSE 1 : l'œil, calculé en tout petit (un point = un caractère) -->
+<script type="x-shader" id="fsScene">#version 300 es
+precision highp float;
+out vec4 sortie;
+uniform vec2 grille, cellule, centre;   // nombre de caractères, taille d'un caractère, centre de l'œil
+uniform float unite, temps;
+uniform vec2 regard;
+uniform float pupille, lueur, dist, ferme;
+uniform vec3 barre;                     // bande de parasites : position, épaisseur, force
+
+const float R = 1.35, RI = .61, XC = 1.27, TAU = 6.2831853;
+const vec3 ROUGE = vec3(1., .055, .015), OS = vec3(1., .56, .23), ROSE = vec3(1., .52, .40);
+
+float sq(float x) { return x * x; }
+// Passage doux de 0 à 1, dans un sens ou dans l'autre (même résultat sur toutes les cartes graphiques)
+float rampe(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0., 1.); return t * t * (3. - 2. * t); }
+float h21(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+float bruit(vec2 p) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f);
+  return mix(mix(h21(i), h21(i + vec2(1., 0.)), f.x), mix(h21(i + vec2(0., 1.)), h21(i + 1.), f.x), f.y);
+}
+float bruitA(float a, float n, float y) {          // bruit qui se referme autour du cercle
+  float x = a * n, i = floor(x), f = fract(x); f = f * f * (3. - 2. * f);
+  float j = floor(y), g = fract(y); g = g * g * (3. - 2. * g);
+  float a0 = mod(i, n), a1 = mod(i + 1., n);
+  return mix(mix(h21(vec2(a0, j)), h21(vec2(a1, j)), f), mix(h21(vec2(a0, j + 1.)), h21(vec2(a1, j + 1.)), f), g);
+}
+float fbm(vec2 p) { return .5 * bruit(p) + .28 * bruit(p * 2.1 + 3.) + .22 * bruit(p * 4.3 + 7.); }
+
+// ---- Paupières ----
+float arc(float x, float k) { float t = clamp(x / XC, -1., 1.); return pow(max(1. - t * t, 0.), k); }
+float ligne(float x) { return mix(-.12, .13, rampe(-1., 1., x / XC)); }
+float hautOuvert(float x) { return ligne(x) + (.50 + .05 * lueur + .12 * dist) * arc(x, .80) * (1. - .10 * x / XC); }
+float bas(float x) { return ligne(x) - (.41 + .03 * lueur + .06 * dist) * arc(x, .90) * (1. + .08 * x / XC) + ferme * .12 * arc(x, 1.); }
+float haut(float x) { return mix(hautOuvert(x), bas(x) - .01, ferme); }
+
+mat3 rotation(vec2 g) {
+  float a = cos(g.x), b = sin(g.x), c = cos(g.y), d = sin(g.y);
+  return mat3(1., 0., 0., 0., c, d, 0., -d, c) * mat3(a, 0., b, 0., 1., 0., -b, 0., a);
+}
+
+// Chaque fonction renvoie : couleur (rgb) et intensité (a), qui choisira le caractère
+vec4 globe(vec2 p) {
+  float r2 = min(dot(p, p), R * R * .97);
+  vec3 q = rotation(regard) * (vec3(p, sqrt(R * R - r2)) / R);
+  vec2 u = q.xy * R / RI + 1e-4;
+  float r = q.z > 0. ? length(u) : 9., an = atan(u.y, u.x) / TAU + .5;
+
+  // Blanc de l'œil : couleur os près de l'iris, rouge vers les coins
+  float veine = 1. - abs(2. * bruit(q.xy * vec2(3.2, 8.) + 2.5 * bruit(q.xy * 3. + 4.)) - 1.);
+  veine = rampe(.76, .97, veine);
+  float os = rampe(1.16, .66, abs(p.x) + .46 * (fbm(q.xy * vec2(4., 6.) + 9.) - .5));
+  vec3 col = mix(ROUGE * .92, mix(OS, ROSE, dist * .8), os * (1. - .75 * veine));
+  float niv = mix(.56, 1., os) * (1. - .30 * veine);
+  // Distorsion : de grandes taches rouge sombre mangent le blanc
+  float tn = fbm(q.xy * 2.6 + vec2(temps * .22, 3.));
+  float tache = rampe(.47, .50, tn) * dist;
+  col = mix(col, vec3(.72, .012, .012), tache);
+  niv = mix(niv, .40, tache);
+  niv *= 1. - .8 * dist * exp(-sq((tn - .465) / .012));
+
+  // Caroncule : le coin intérieur, bordé d'un pli sombre
+  vec2 c = (p - vec2(-1.20, ligne(-1.2) + .02)) / vec2(.36, .20);
+  float lc = length(c);
+  if (lc < 1.) { col = mix(ROUGE, vec3(1., .30, .12), rampe(.7, 0., length(c - vec2(.45, .05)))); niv = .72; }
+  niv *= 1. - .85 * exp(-sq((lc - 1.) / .10)) * (1. - .7 * dist);
+
+  // Iris : fibres rouges, entailles noires sur le bord extérieur
+  float rim = 1. + .05 * (bruitA(an, 60., 1.) - .5) * (1. - lueur) * (1. - dist);
+  if (r < rim + .10) {
+    float fibre = bruitA(an, 150., r * 3.) * .6 + bruitA(an, 64., r * 2. + 20.) * .4;
+    float taille = bruitA(an + .010 * bruitA(an, 24., r * 5.), 74., r * 1.3 + 5.) * .72 + bruitA(an, 150., r * 2.5 + 9.) * .28;
+    float entaille = rampe(.63, .67, taille + .26 * rampe(.62, 1.02, r) - .13);
+    entaille *= rampe(.56, .70, r) * (1. - rampe(.15, .85, lueur)) * (1. - dist);
+    float ni = (.60 + .36 * fibre) * (1. - entaille);
+    ni = mix(ni, 1., max(lueur * .75, dist * .9));
+    ni *= 1. - .25 * rampe(.75, 1., r) * (1. - lueur) * (1. - dist);
+    vec3 ci = mix(ROUGE, vec3(1., .10, .03), fibre * lueur);
+
+    // Pupille : ronde, puis fendue comme celle d'un reptile
+    vec2 m = vec2(mix(pupille, .10, dist), mix(pupille, .50, dist));
+    float y = 1. - sq(u.y / m.y);
+    float larg = m.x * pow(max(y, 0.), mix(.5, 1., dist));
+    float trou = y > 0. ? rampe(.03, -.03, abs(u.x) - larg) : 0.;
+    // Pendant la lueur, une braise s'allume au fond
+    float braise = rampe(.30, .9, lueur) * (1. - dist);
+    float rb = r / max(pupille, .05) + .25 * (bruit(u * 22. + temps * 2.) - .5);
+    float nb = braise * rampe(.66, .52, rb) * .60;
+    ni = mix(ni, nb, trou);
+    ci = mix(ci, vec3(.86, .05, .03), trou);
+
+    float dans = rampe(rim + .015, rim - .015, r);
+    niv *= 1. - rampe(.045, .012, abs(r - rim - .015)) * .85 * rampe(-.2, .6, u.x * sign(u.x + regard.x * 6.) - .2) * (1. - .8 * dist);
+    col = mix(col, ci, dans); niv = mix(niv, ni, dans);
+  }
+
+  // Ombre de la paupière du haut, liseré sombre en bas
+  float du = haut(p.x) - p.y, db = p.y - bas(p.x), feu = max(lueur, dist);
+  niv *= 1. - (.95 - .35 * feu) * exp(-max(du, 0.) * mix(11., 20., feu));
+  niv *= 1. - .9 * exp(-sq(db / .022)) * rampe(.35, .75, abs(p.x - .55 * regard.x));
+
+  // Reflet de fenêtre, quatre carreaux
+  vec2 f = p - vec2(-.235, .235 + .04 * dist) - vec2(sin(regard.x), sin(regard.y)) * R * .52;
+  f.x += f.y * .10;
+  vec2 b = vec2(.118, .092) - abs(f);
+  if (min(b.x, b.y) > 0. && du > .02) {
+    float croix = min(abs(f.x) / .016, abs(f.y) / .014);
+    col = mix(vec3(1., .45, .18), vec3(1., .88, .52), rampe(.6, 1.3, croix));
+    niv = mix(.72, 1., rampe(.6, 1.3, croix));
+  }
+  return vec4(col, niv);
+}
+
+vec4 peau(vec2 p) {
+  float x = p.x, feu = max(lueur, dist * .55);
+  float n = fbm(p * vec2(7., 9.) + 2.), poil = bruit(vec2(x * 46. + p.y * 9., p.y * 5.));
+  float cotes = rampe(1.46, 1.16, abs(x + .02));
+  // Sous l'œil : éclairé par l'iris, bord irrégulier
+  float s = bas(x) - p.y;
+  float prof = (.21 + .36 * feu) * (.45 + .55 * arc(x * .82, 1.)) * (1. - .30 * exp(-sq((x - .02) / .07)));
+  float dessous = rampe(prof, prof * .30, s + .22 * (n - .5)) * rampe(-.005, .02, s);
+  float ride = 1. - .85 * exp(-sq((s - .075 - .05 * abs(x) - .02 * n) / .014)) * rampe(.45, .8, abs(x)) * step(.35, n);
+  dessous *= (.60 + .36 * feu) * ride * cotes;
+  // Au-dessus du pli : une bande de peau, effilochée comme des sourcils
+  float c = p.y - (hautOuvert(x) + .115 + .05 * arc(x, 1.));
+  float ep = (.075 + .13 * lueur + .05 * dist) * (.55 + .6 * arc(x * .85, 1.));
+  float dessus = rampe(ep, ep * .45, c + .16 * (poil - .5) + .12 * (n - .5)) * rampe(0., .022, c);
+  dessus *= mix(rampe(.34, .60, n + .25 * arc(x, 1.)), 1., lueur) * (.56 + .28 * lueur) * cotes;
+  // Paupière qui descend pendant un clignement
+  float pau = step(haut(x), p.y) * step(c, 0.) * rampe(.0, .25, ferme) * (.38 + .30 * n) * step(abs(x), XC);
+  pau *= rampe(0., .035, p.y - haut(x)) * rampe(0., .05, -c);
+  float niv = max(max(dessous, dessus), pau);
+  return vec4(mix(ROUGE * .86, ROUGE, feu), niv);
+}
+
+vec4 scene(vec2 p) {
+  float x = p.x;
+  bool dedans = abs(x) < XC && p.y < haut(x) && p.y > bas(x);
+  vec4 c = dedans ? globe(p) : peau(p);
+  return vec4(c.rgb * c.a, c.a);
+}
+
+void main() {
+  vec2 cel = floor(gl_FragCoord.xy);
+  float horloge = floor(temps * 14.);
+
+  // Bugs d'image : des paquets de lignes glissent sur le côté
+  float paquet = floor(cel.y / 3.), dec = 0.;
+  if (h21(vec2(paquet, horloge)) < dist * .16) dec = (h21(vec2(paquet, horloge + 40.)) - .5) * .42 * dist;
+  dec += (h21(vec2(cel.y, horloge + 7.)) - .5) * .028 * dist;
+
+  vec4 s = vec4(0.);
+  for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+    vec2 p = ((cel + .25 + .5 * vec2(i, j)) * cellule - centre) / unite;
+    p.x += dec;
+    s += scene(p) * .25;
+  }
+  // Seuil : ce qui est trop sombre devient du vide, avec un bord effrité
+  s *= rampe(.20, .30, s.a + .10 * (h21(cel) - .5));
+
+  // Particules et traits qui s'échappent
+  if (dist > .01) {
+    vec2 p = ((cel + .5) * cellule - centre) / unite;
+    float a = h21(cel + 17.), vie = floor(temps * 5. + a * 5.);
+    float zone = exp(-1.1 * dot(p * vec2(.75, 1.), p * vec2(.75, 1.)));
+    if (h21(cel + vie * 3.7) < dist * (.0012 + .036 * zone) && s.a < .1) s = vec4(vec3(.85, .22, .22), 1.) * (.25 + .40 * a);
+    float t0 = h21(vec2(cel.y, horloge + 90.));
+    float debut = h21(vec2(cel.y, horloge + 3.)) * grille.x, l = cel.x - debut;
+    if (t0 < .018 * dist && l > 0. && l < grille.x * .10 && s.a < .3) s = vec4(ROUGE, 1.) * .5;
+  }
+  // Bande de parasites, teintée de vert au milieu
+  if (abs(cel.y - barre.x * grille.y) < barre.y) {
+    float v = h21(cel + horloge * 5.) * barre.z, m = exp(-sq((cel.x / grille.x - .5) / .22));
+    s = mix(s, vec4(mix(vec3(.80, .80, .76), vec3(.55, .86, .42), m), 1.) * v, barre.z);
+  }
+  sortie = clamp(s, 0., 1.);
+}
+</script>
+
+<!-- PASSE 2 : chaque point devient un caractère, plus un halo -->
+<script type="x-shader" id="fsAscii">#version 300 es
+precision highp float;
+out vec4 sortie;
+uniform sampler2D tScene, tLettres;
+uniform vec2 grille, cellule, viseur;
+uniform float nombre, temps, lueur;
+float h21(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+void main() {
+  vec2 g = gl_FragCoord.xy / cellule, cel = floor(g), f = g - cel;
+  vec4 s = texelFetch(tScene, ivec2(min(cel, grille - 1.)), 0);
+  float niv = s.a; vec3 col = s.rgb / max(niv, .02);
+
+  // Petite croix : le point que l'œil regarde
+  vec2 d = abs(cel - floor(viseur));
+  if ((d.y < .5 && d.x < 1.5) || (d.x < .5 && d.y < 1.5)) { niv = max(niv, .85); col = mix(col, vec3(1., .22, .20), .9); }
+
+  // Le caractère dépend de l'intensité, avec un léger scintillement
+  float k = niv * (nombre - 1.) + (h21(cel + floor(temps * 9.)) - .5) * 1.1 * step(.05, niv);
+  float n = clamp(floor(k + .5), niv > .05 ? 1. : 0., nombre - 1.);
+  vec2 px = floor(f * cellule);
+  float encre = texelFetch(tLettres, ivec2(n * cellule.x + px.x, cellule.y - 1. - px.y), 0).r;
+  float trame = smoothstep(0., .16, f.y) * (1. - smoothstep(.80, 1., f.y));     // ligne noire entre les rangées
+  vec3 c = col * (encre * (.50 + .62 * niv) + trame * niv * (.12 + .42 * niv) * (1. + .55 * lueur));
+
+  // Halo : versions floues de l'œil, ajoutées doucement
+  vec2 uv = g / grille;
+  vec3 halo = textureLod(tScene, uv, 2.).rgb * .10 + textureLod(tScene, uv, 3.).rgb * .08 + textureLod(tScene, uv, 4.5).rgb * .09;
+  c += halo * (.8 + .9 * lueur);
+  c = c / (1. + max(max(c.r, c.g), c.b) * .12) * 1.12;
+  sortie = vec4(pow(max(c, 0.), vec3(.88)) + vec3(.030, .023, .026), 1.);
+}
+</script>
+
+<script>
+/* ============ 4. RÉGLAGES : amuse-toi ici ============ */
+const REGLAGES = {
+  densite: 92,                       // rangées de caractères dans la hauteur de référence
+  lettres: ' .,:;=+*coaXY0#%&@',     // du plus vide au plus plein
+  vitesseRegard: 9,
+  amplitudeX: .40, amplitudeY: .20,  // rotation maximale, en radians
+  pupille: .52,                      // taille au repos
+  retourAuto: 4                      // secondes sans toucher avant le pilote auto
+};
+
+{
+const $ = id => document.getElementById(id);
+const toile = $('oeil');
+const gl = toile.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+const calme = matchMedia('(prefers-reduced-motion: reduce)');
+const borne = (v, a, b) => Math.min(b, Math.max(a, v));
+const hasard = (a, b) => a + Math.random() * (b - a);
+const vers = (v, cible, vitesse, dt) => v + (cible - v) * (1 - Math.exp(-dt * vitesse));
+
+/* ============ 5. ÉTAT ============ */
+const etat = {
+  temps: 0, auto: 0,                    // horloge générale, horloge du pilote auto
+  x: 0, y: 0, cibleX: 0, cibleY: 0,     // regard
+  pupille: REGLAGES.pupille, lueur: 0, dist: 0,
+  ferme: 0, cligne: -1, prochain: 2.6,
+  pointeur: null, dernier: -99, appui: false, colere: 0,
+  barreY: 0, barreH: 2, barreFin: -1, prochaineBarre: 0
+};
+
+/* ============ 6. PILOTE AUTO : le scénario de 16 secondes ============
+   [seconde, regard x, regard y, pupille, lueur, distorsion]            */
+const DUREE = 16;
+const SCENARIO = [
+  [0.0,  .00,  .00, .52, 0, 0],   [0.8, -.35, -.30, .54, 0, 0],
+  [1.5,  .05, -.05, .52, 0, 0],   [2.0,  .70,  .30, .56, 0, 0],
+  [2.9,  .62,  .05, .30, 0, 0],   [4.0,  .32,  .05, .32, .25, 0],
+  [4.8,  .16,  .02, .38, .60, 0], [5.8,  .06,  .00, .50, 1, 0],
+  [6.8,  .00,  .00, .52, .80, 0], [7.5, -.10,  .00, .54, .55, 0],
+  [7.95, -.45, .05, .50, .45, 1], [9.2, -.62, -.05, .50, .40, 1],
+  [9.6,  .72,  .00, .50, .40, 1], [10.7, .74, -.04, .50, .35, 1],
+  [11.1, .55,  .15, .52, .30, 0], [12.2, .28,  .15, .54, 0, 0],
+  [13.4, .10, -.10, .50, 0, 0],   [14.6, -.20, .10, .52, 0, 0],
+  [16.0, .00,  .00, .52, 0, 0]
+];
+function scenario(t) {
+  let i = 0; while (i < SCENARIO.length - 2 && SCENARIO[i + 1][0] <= t) i++;
+  const a = SCENARIO[i], b = SCENARIO[i + 1], k = borne((t - a[0]) / (b[0] - a[0]), 0, 1);
+  const m = n => a[n] + (b[n] - a[n]) * k;
+  // Le regard saute d'un point à l'autre ; le reste évolue en continu
+  return { x: a[1], y: a[2], pupille: m(3), lueur: m(4), dist: a[5] };
+}
+
+/* ============ 7. ANIMATION ============ */
+function animer(dt) {
+  const e = etat, r = REGLAGES;
+  e.temps += dt;
+  const manuel = e.pointeur && (e.appui || e.temps - e.dernier < r.retourAuto);
+  let cPupille, cLueur, cDist;
+
+  if (manuel) {
+    // Le regard suit la souris ou le doigt
+    e.cibleX = Math.tanh((e.pointeur.x - vue.cx) / vue.unite / 1.1);
+    e.cibleY = Math.tanh((vue.cy - e.pointeur.y) / vue.unite / .8);
+    // Rester appuyé fait monter la colère : lueur d'abord, distorsion ensuite
+    e.colere = e.appui ? Math.min(e.colere + dt / 2.6, 1) : Math.max(e.colere - dt / .9, 0);
+    cLueur = borne(e.colere / .6, 0, 1); cDist = e.colere > .68 ? 1 : 0;
+    if (cDist) cLueur = .4;
+    const pres = Math.hypot(e.pointeur.x - vue.cx, e.pointeur.y - vue.cy) / vue.unite;
+    cPupille = r.pupille - .16 * Math.exp(-pres * 1.4) * (1 - cLueur);
+    e.auto = 0;
+  } else {
+    e.colere = 0;
+    e.auto = (e.auto + dt) % DUREE;
+    const s = scenario(e.auto);
+    e.cibleX = s.x; e.cibleY = s.y; cPupille = s.pupille; cLueur = s.lueur; cDist = s.dist;
+  }
+  if (calme.matches) cDist *= .35;
+
+  e.x = vers(e.x, e.cibleX * r.amplitudeX, r.vitesseRegard, dt);
+  e.y = vers(e.y, e.cibleY * r.amplitudeY, r.vitesseRegard, dt);
+  e.pupille = vers(e.pupille, cPupille + .008 * Math.sin(e.temps * 2.1), 6, dt);
+  e.lueur = vers(e.lueur, cLueur, 5, dt);
+  e.dist = vers(e.dist, cDist, cDist > e.dist ? 7 : 5, dt);
+
+  // Clignement (jamais pendant la distorsion)
+  if (e.cligne < 0 && e.temps > e.prochain && e.dist < .1 && e.lueur < .5) e.cligne = e.temps;
+  if (e.cligne >= 0) {
+    const s = e.temps - e.cligne, k = s < .09 ? s / .09 : s < .13 ? 1 : 1 - (s - .13) / .2;
+    e.ferme = borne(k, 0, 1); e.ferme = e.ferme * e.ferme * (3 - 2 * e.ferme);
+    if (s > .33) { e.ferme = 0; e.cligne = -1; e.prochain = e.temps + hasard(2.8, 6); }
+  }
+  // Bande de parasites, de temps en temps pendant la distorsion
+  if (e.dist > .6 && e.temps > e.prochaineBarre && !calme.matches) {
+    e.barreY = Math.random() < .6 ? hasard(.52, .68) : hasard(.05, .95);
+    e.barreH = hasard(1, 2.2); e.barreFin = e.temps + .09; e.prochaineBarre = e.temps + hasard(.35, .9);
+  }
+}
+
+/* ============ 8. MISE EN PLACE DE WEBGL ============ */
+let scene, ascii, tampon, tScene, tLettres;
+function programme(id) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, 'vs'], [gl.FRAGMENT_SHADER, id]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, $(src).textContent.trim()); gl.compileShader(s); gl.attachShader(p, s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) console.error(src, gl.getShaderInfoLog(s));
+  }
+  gl.bindAttribLocation(p, 0, 'pos'); gl.linkProgram(p);
+  const loc = {};
+  return { p, u: n => loc[n] ??= gl.getUniformLocation(p, n) };
+}
+function preparer() {
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  scene = programme('fsScene'); ascii = programme('fsAscii');
+  tScene = gl.createTexture(); tLettres = gl.createTexture(); tampon = gl.createFramebuffer();
+  redimensionner();
+}
+
+/* ============ 9. TAILLE ET PLANCHE DE CARACTÈRES ============ */
+const vue = { L: 1, H: 1, ratio: 1, unite: 1, cx: 0, cy: 0, cl: 5, ch: 10, cols: 1, rangs: 1 };
+function redimensionner() {
+  const v = vue;
+  v.L = innerWidth; v.H = innerHeight; v.ratio = Math.min(devicePixelRatio || 1, 3);
+  v.unite = Math.min(v.L / (v.L < v.H ? 2.55 : 3.3), v.H / 2.25);
+  v.cx = v.L / 2; v.cy = v.H / 2;
+  toile.width = Math.round(v.L * v.ratio); toile.height = Math.round(v.H * v.ratio);
+  // Un caractère fait toujours un nombre entier de pixels : le texte reste net
+  v.ch = Math.max(8, Math.round(v.unite * 2.34 / REGLAGES.densite * v.ratio));
+  v.cl = Math.max(4, Math.round(v.ch * .52));
+  v.cols = Math.ceil(toile.width / v.cl); v.rangs = Math.ceil(toile.height / v.ch);
+
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tScene);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, v.cols, v.rangs, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, tampon);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tScene, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+  const c = document.createElement('canvas'), n = REGLAGES.lettres.length;
+  c.width = n * v.cl; c.height = v.ch;
+  const x = c.getContext('2d');
+  x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height); x.fillStyle = '#fff';
+  x.font = `700 ${v.ch * .94}px Consolas, Menlo, "DejaVu Sans Mono", monospace`;
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  [...REGLAGES.lettres].forEach((l, i) => {
+    x.save(); x.beginPath(); x.rect(i * v.cl, 0, v.cl, v.ch); x.clip();
+    x.fillText(l, (i + .5) * v.cl, v.ch * .52); x.restore();
+  });
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tLettres);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  $('densite').textContent = v.rangs;
+}
+addEventListener('resize', () => gl && redimensionner());
+
+/* ============ 10. DESSIN ============ */
+function dessiner() {
+  const e = etat, v = vue;
+  // Passe 1 : l'œil en miniature
+  gl.bindFramebuffer(gl.FRAMEBUFFER, tampon); gl.viewport(0, 0, v.cols, v.rangs);
+  gl.useProgram(scene.p); let u = scene.u;
+  gl.uniform2f(u('grille'), v.cols, v.rangs); gl.uniform2f(u('cellule'), v.cl, v.ch);
+  gl.uniform2f(u('centre'), v.cx * v.ratio, toile.height - v.cy * v.ratio);
+  gl.uniform1f(u('unite'), v.unite * v.ratio); gl.uniform1f(u('temps'), e.temps % 600);
+  gl.uniform2f(u('regard'), e.x, e.y); gl.uniform1f(u('pupille'), e.pupille);
+  gl.uniform1f(u('lueur'), e.lueur); gl.uniform1f(u('dist'), e.dist); gl.uniform1f(u('ferme'), e.ferme);
+  gl.uniform3f(u('barre'), e.barreY, e.barreH, e.temps < e.barreFin ? .85 : 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.activeTexture(gl.TEXTURE0); gl.generateMipmap(gl.TEXTURE_2D);
+  // Passe 2 : les caractères, en pleine définition
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, toile.width, toile.height);
+  gl.useProgram(ascii.p); u = ascii.u;
+  gl.uniform1i(u('tScene'), 0); gl.uniform1i(u('tLettres'), 1);
+  gl.uniform2f(u('grille'), v.cols, v.rangs); gl.uniform2f(u('cellule'), v.cl, v.ch);
+  gl.uniform1f(u('nombre'), REGLAGES.lettres.length); gl.uniform1f(u('temps'), e.temps % 600);
+  gl.uniform1f(u('lueur'), e.lueur);
+  gl.uniform2f(u('viseur'), viseur.x * v.ratio / v.cl, (toile.height - viseur.y * v.ratio) / v.ch);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+// La petite croix va vers le curseur, ou vers le point choisi par le pilote auto
+const viseur = { x: 0, y: 0 };
+function bougerViseur(dt) {
+  const e = etat, v = vue, manuel = e.pointeur && (e.appui || e.temps - e.dernier < REGLAGES.retourAuto);
+  const x = manuel ? e.pointeur.x : v.cx + e.cibleX * .75 * v.unite, y = manuel ? e.pointeur.y : v.cy - e.cibleY * .4 * v.unite;
+  viseur.x = vers(viseur.x || x, x, manuel ? 40 : 7, dt); viseur.y = vers(viseur.y || y, y, manuel ? 40 : 7, dt);
+  return manuel;
+}
+
+/* ============ 11. SOURIS, DOIGT, CLAVIER ============ */
+const viser = ev => { etat.pointeur = { x: ev.clientX, y: ev.clientY }; etat.dernier = etat.temps; };
+const lacher = () => { etat.appui = false; etat.dernier = etat.temps; };
+addEventListener('pointermove', viser);
+addEventListener('pointerdown', ev => { viser(ev); etat.appui = true; });
+addEventListener('pointerup', lacher); addEventListener('pointercancel', lacher); addEventListener('blur', lacher);
+addEventListener('contextmenu', ev => ev.preventDefault());
+addEventListener('keydown', ev => { if (ev.key.toLowerCase() === 'h') document.body.classList.toggle('nu'); });
+
+/* ============ 12. TEXTES DES COINS ============ */
+let ips = 60, prochainTexte = 0;
+function ecrire(manuel, ms) {
+  if (ms < prochainTexte) return;
+  prochainTexte = ms + 120;
+  const e = etat, l = Math.round(e.lueur * 100);
+  $('humeur').textContent = e.dist > .3 ? 'DISTORSION' : l > 12 ? `LUEUR ${l}%` : e.ferme > .5 ? 'CLIGNE' : 'FIXE';
+  $('mesure').textContent = `${Math.round(ips)} IPS   ${vue.L}x${vue.H}`;
+  $('pilote').textContent = manuel ? 'TU CONTROLES' : 'PILOTE AUTO';
+}
+
+/* ============ 13. BOUCLE PRINCIPALE ============ */
+let avant = 0;
+function boucle(ms) {
+  requestAnimationFrame(boucle);
+  const brut = avant ? (ms - avant) / 1000 : .016, dt = borne(brut, 0, .05);
+  avant = ms;
+  if (gl.isContextLost()) return;
+  if (brut > 0) ips += (1 / brut - ips) * .05;
+  animer(dt); ecrire(bougerViseur(dt), ms); dessiner();
+}
+if (!gl) $('secours').style.display = 'grid';
+else {
+  toile.addEventListener('webglcontextlost', ev => ev.preventDefault());
+  toile.addEventListener('webglcontextrestored', preparer);
+  preparer(); requestAnimationFrame(boucle);
+}
+window.oeil = etat;   // pour bricoler dans la console
+}
+</script>
+</body>
+</html>
